@@ -51,8 +51,11 @@ tests can link everything without duplicating source lists.
 
 - **notmuch installs no `notmuch.pc`.** CMake locates it with `find_path`/`find_library`.
   Never convert it to `pkg_check_modules`. GMime does ship `gmime-3.0.pc` and uses pkg-config.
-- Qt 6.11.1 including WebEngine ships in Slackware's monolithic `qt6` package; there is no
-  separate `qt6-webengine`.
+- Since 2026-11-28 Slackware ships Qt 6.12 as `qt6` and WebEngine separately as
+  `qt6-webengine` (6.140). Before that both were one monolithic `qt6` package.
+- **A `cmark-gfm` update changes its soname** (`libcmark-gfm.so.0.29.0.gfm.N`), so the
+  binary stops starting until rebuilt. Check `ldd build/src/qtmaildir | grep 'not found'`
+  first when it will not start after a system update.
 - CMake 4.3.4 rejects `cmake_minimum_required(VERSION <3.5)`. Keep 3.21.
 - **gmime headers must be included before any Qt header in the same translation unit.**
   glib declares a struct field named `signals`, which Qt defines as a macro.

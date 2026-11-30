@@ -29,7 +29,9 @@ function(add_qtmaildir_test name)
     target_link_libraries(test_${name} PRIVATE qtmaildir_lib Qt6::Test)
     add_test(NAME ${name} COMMAND test_${name})
     set_tests_properties(${name} PROPERTIES
-        ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+        # --disable-gpu: QtWebEngine 6.140's in-process GPU thread hits a
+        # SIGTRAP under offscreen, which has no GPU to offer anyway.
+        ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QTWEBENGINE_CHROMIUM_FLAGS=--disable-gpu")
 endfunction()
 
 add_qtmaildir_test(keymap)

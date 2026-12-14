@@ -32,7 +32,9 @@ importable (same directory, or on PYTHONPATH).
 """
 
 import itertools
+import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -268,6 +270,77 @@ def run_tag(arguments, query):
     return True
 
 
+def wordlist_dir():
+    """Where bogo-train writes the wordlist and this hook reads it."""
+    return Path(os.environ.get("BOGOFILTER_DIR")
+                or Path.home() / ".bogofilter")
+
+
+def classify():
+    """Score tag:new with bogofilter: `+bogo/spam` or `+bogo/unsure` (item 219).
+
+    A VERDICT, not a decision. Nothing here touches `spam`, `inbox` or
+    `unread`; a rule matching `tag:bogo/spam` decides what a verdict does, so
+    the policy stays in the rules file and can be switched off there. That is
+    why this runs BEFORE the rules.
+
+    It never fails the run. No bogofilter, no wordlist or a scoring error
+    means no verdict and a log line, and the rules run as before: a missing
+    classifier must not cost the tagging the rules would have done, nor
+    leave tag:new set forever.
+    """
+    directory = wordlist_dir()
+    # Checked first because bogofilter CREATES its directory when asked to
+    # score without one, and an empty one would look like a trained filter.
+    if not shutil.which("bogofilter") or not (directory / "wordlist.db").exists():
+        return
+
+    result = subprocess.run(
+        ["notmuch", "show", "--format=json", "--body=false",
+         "--entire-thread=false", "--", SCOPE],
+        capture_output=True, text=True)
+    if result.returncode != 0:
+        log(f"classifier: notmuch show failed: {result.stderr.strip()}")
+        return
+
+    # First file of each message: a message with two files is one message,
+    # and its copies carry the same content.
+    ids = {}
+    def walk(node):
+        if isinstance(node, dict):
+            if node.get("filename"):
+                ids.setdefault(node["filename"][0], node["id"])
+        elif isinstance(node, list):
+            for child in node:
+                walk(child)
+    walk(json.loads(result.stdout or "[]"))
+    if not ids:
+        return
+
+    # Bulk mode prints `<path> <S|H|U> <score>` per file. A file it cannot
+    # read goes to stderr and the rest are still scored, so parse what came
+    # back rather than trusting the exit status.
+    scored = subprocess.run(
+        ["bogofilter", "-d", str(directory), "-T", "-b"],
+        input="".join(f"{path}\n" for path in ids),
+        capture_output=True, text=True)
+    if scored.stderr.strip():
+        log(f"classifier: {scored.stderr.strip()}")
+
+    verdicts = {"S": [], "U": []}
+    for line in scored.stdout.splitlines():
+        parts = line.rsplit(" ", 2)
+        if len(parts) == 3 and parts[0] in ids and parts[1] in verdicts:
+            verdicts[parts[1]].append(ids[parts[0]])
+
+    for letter, tag in (("S", "bogo/spam"), ("U", "bogo/unsure")):
+        if verdicts[letter]:
+            query = " or ".join(f"id:{_quote(i)}" for i in verdicts[letter])
+            run_tag([f"+{tag}"], query)
+    log(f"classifier: {len(verdicts['S'])} spam, "
+        f"{len(verdicts['U'])} unsure of {len(ids)}")
+
+
 _counter = itertools.count(1)
 
 
@@ -441,6 +514,8 @@ def main():
     # sync log, which is where someone looks when a tag stops appearing.
     for warning in store.warnings:
         log(warning)
+
+    classify()
 
     applied = []
     for rule in mailrules.ordered(store.rules):

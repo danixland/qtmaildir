@@ -13,6 +13,14 @@ point at which they are stable.
 
 ### Added
 
+- A local spam classifier in the `post-new` hook. When bogofilter is
+  installed and trained, arriving mail it scores as spam is tagged
+  `bogo/spam`, and mail it cannot decide `bogo/unsure`. The tags are a
+  verdict only: nothing is archived, moved or marked spam unless a tagging
+  rule matching `tag:bogo/spam` says so. `assets/hooks/bogo-train` builds
+  the wordlist from the `spam` tag, so correcting a tag is how it learns;
+  run it by hand or from cron. With no bogofilter or no wordlist the hook
+  behaves exactly as before.
 - A tagging rule can move the mail it matches into the spam or trash
   folder, through a new **Move to** field in the rules dialog. Each message
   goes to the folder its own account configures (`spam` / `trash`), never to

@@ -49,7 +49,7 @@ def files(env, query):
     return len([line for line in result.stdout.splitlines() if line])
 
 
-def make_message(maildir, name, sender, subject):
+def make_message(maildir, name, sender, subject, body="body"):
     path = maildir / "new" / name
     path.write_text(
         f"From: {sender}\n"
@@ -57,7 +57,7 @@ def make_message(maildir, name, sender, subject):
         f"Subject: {subject}\n"
         f"Message-Id: <{name}@example.org>\n"
         f"Date: Mon, 11 Aug 2026 10:00:00 +0000\n"
-        f"\nbody\n")
+        f"\n{body}\n")
 
 
 def setup_database(tmp):
@@ -815,6 +815,122 @@ def test_a_message_id_holding_a_quote_still_moves():
         assert result.returncode == 0, result.stderr
         assert names(root / "acct-one/Inbox/new") == ["keep-one"], result.stderr
         assert len(names(root / "acct-one/Spam/cur")) == 2
+
+
+# The classifier (item 219). Two vocabularies that share no token, so a
+# wordlist trained on a few of each scores an unseen member of either class
+# with certainty and the assertions do not ride on bogofilter's thresholds.
+SPAM_BODY = "pacco consegna clicca qui pagamento tracciamento spedizione"
+HAM_BODY = "see you at the restaurant tonight with the kids and grandma"
+
+
+def setup_classifier(tmp, trained=True):
+    """A database with one spammy and one ordinary message waiting under
+    tag:new, and, when `trained`, a wordlist built from a separate corpus
+    the index never sees."""
+    maildir = Path(tmp) / "Mail"
+    for sub in ("new", "cur", "tmp"):
+        (maildir / sub).mkdir(parents=True)
+    make_message(maildir, "fake", "Courier <x@abc.example.net>",
+                 "il tuo pacco in consegna", SPAM_BODY)
+    make_message(maildir, "real", "friend@example.org", "dinner", HAM_BODY)
+
+    config = Path(tmp) / "notmuch-config"
+    config.write_text(
+        f"[database]\npath={maildir}\n\n"
+        f"[new]\ntags=new;unread;inbox\n\n"
+        f"[user]\nname=Test\nprimary_email=you@example.org\n")
+    env = dict(os.environ)
+    env["NOTMUCH_CONFIG"] = str(config)
+    env["XDG_CONFIG_HOME"] = str(Path(tmp) / "config")
+    env["BOGOFILTER_DIR"] = str(Path(tmp) / "bogofilter")
+    subprocess.run(["notmuch", "new"], env=env, capture_output=True, check=True)
+
+    if trained:
+        corpus = Path(tmp) / "corpus"
+        corpus.mkdir()
+        for flag, body in (("-s", SPAM_BODY), ("-n", HAM_BODY)):
+            for i in range(3):
+                path = corpus / f"{flag}{i}"
+                path.write_text(f"From: a{i}@example.org\nSubject: x\n\n{body}\n")
+                subprocess.run(["bogofilter", "-d", env["BOGOFILTER_DIR"], flag,
+                                "-B", str(path)], check=True)
+    return env
+
+
+def test_the_classifier_tags_spam_and_leaves_ordinary_mail_alone():
+    with tempfile.TemporaryDirectory() as tmp:
+        env = setup_classifier(tmp)
+        write_rules(env, [])
+        result = subprocess.run([str(HOOK)], env=env, capture_output=True,
+                                text=True)
+        assert result.returncode == 0, result.stderr
+        assert count(env, "tag:bogo/spam") == 1
+        assert count(env, "tag:bogo/spam and from:x@abc.example.net") == 1
+        assert count(env, "tag:bogo/unsure") == 0
+        # A verdict, not a decision: nothing else about the mail moves.
+        assert count(env, "tag:spam") == 0
+        assert count(env, "tag:inbox and tag:unread") == 2
+        assert count(env, "tag:new") == 0
+
+
+def test_a_rule_can_act_on_the_verdict():
+    """Scoring runs before the rules, so policy stays in the rules file."""
+    with tempfile.TemporaryDirectory() as tmp:
+        env = setup_classifier(tmp)
+        write_rules(env, [{"id": "bogo", "stage": 10, "add": ["spam"],
+                           "query": "tag:bogo/spam"}])
+        subprocess.run([str(HOOK)], env=env, capture_output=True, check=True)
+        assert count(env, "tag:spam") == 1
+        assert count(env, "tag:spam and from:friend@example.org") == 0
+
+
+def test_no_wordlist_means_no_verdict_and_the_rules_still_run():
+    with tempfile.TemporaryDirectory() as tmp:
+        env = setup_classifier(tmp, trained=False)
+        write_rules(env, [{"id": "notify", "add": ["seen"],
+                           "query": "from:friend@example.org"}])
+        result = subprocess.run([str(HOOK)], env=env, capture_output=True,
+                                text=True)
+        assert result.returncode == 0, result.stderr
+        assert count(env, "tag:seen") == 1
+        assert count(env, "tag:bogo/spam or tag:bogo/unsure") == 0
+        assert count(env, "tag:new") == 0
+        # bogofilter creates its directory when asked to score without one;
+        # the hook must not leave that behind.
+        assert not Path(env["BOGOFILTER_DIR"]).exists()
+
+
+def test_training_builds_the_wordlist_from_the_spam_tag():
+    """bogo-train reads the truth from tags, so a corrected tag is what the
+    next training learns from."""
+    with tempfile.TemporaryDirectory() as tmp:
+        env = setup_classifier(tmp, trained=False)
+        maildir = Path(tmp) / "Mail"
+        for i in range(3):
+            make_message(maildir, f"s{i}", f"s{i}@example.net", "pacco",
+                         SPAM_BODY)
+            make_message(maildir, f"h{i}", f"h{i}@example.org", "hello",
+                         HAM_BODY)
+        subprocess.run(["notmuch", "new"], env=env, capture_output=True,
+                       check=True)
+        subprocess.run(["notmuch", "tag", "+spam", "--",
+                        "id:s0@example.org or id:s1@example.org"
+                        " or id:s2@example.org"], env=env, check=True)
+        # The two fixture messages stay under tag:new and must not be learnt.
+        subprocess.run(["notmuch", "tag", "-new", "--",
+                        "tag:new and not id:fake@example.org"
+                        " and not id:real@example.org"], env=env, check=True)
+
+        result = subprocess.run([str(HOOK.parent / "bogo-train")], env=env,
+                                capture_output=True, text=True)
+        assert result.returncode == 0, result.stderr
+        assert "spam 3, ham 3" in result.stdout, result.stdout
+
+        write_rules(env, [])
+        subprocess.run([str(HOOK)], env=env, capture_output=True, check=True)
+        assert count(env, "tag:bogo/spam") == 1
+        assert count(env, "tag:bogo/spam and id:fake@example.org") == 1
 
 
 def run_all():

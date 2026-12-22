@@ -824,6 +824,84 @@ SPAM_BODY = "pacco consegna clicca qui pagamento tracciamento spedizione"
 HAM_BODY = "see you at the restaurant tonight with the kids and grandma"
 
 
+def queue(env, name, role):
+    """What `mailctl act` leaves behind once the user has confirmed."""
+    subprocess.run(["notmuch", "tag", f"+queue/{role}", "-inbox", "--",
+                    f"id:{name}@example.org"], env=env, check=True)
+
+
+def run_hook(env):
+    return subprocess.run([str(HOOK)], env=env, capture_output=True, text=True)
+
+
+def test_queued_mail_moves_without_a_rules_file():
+    with tempfile.TemporaryDirectory() as tmp:
+        env, root = setup_move(tmp)
+        subprocess.run(["notmuch", "tag", "-new", "--", "*"], env=env,
+                       check=True)
+        queue(env, "junk-one", "trash")
+        queue(env, "junk-two", "spam")
+        # An origin left by an earlier trip must not survive beside this one.
+        subprocess.run(["notmuch", "tag", "+moved-from:Old", "--",
+                        "id:junk-one@example.org"], env=env, check=True)
+
+        result = run_hook(env)
+        assert result.returncode == 0, result.stderr
+
+        assert len(names(root / "acct-one/Trash/cur")) == 1
+        assert len(names(root / "acct-two/[Provider]/Spam/cur")) == 1
+        for name, tag in (("junk-one", "deleted"), ("junk-two", "spam")):
+            assert count(env, f"id:{name}@example.org and tag:{tag} and "
+                              f'tag:"moved-from:Inbox"') == 1, name
+        assert count(env, 'tag:"moved-from:Old"') == 0
+        assert count(env, "tag:queue/trash or tag:queue/spam") == 0
+        assert count(env, "(tag:deleted or tag:spam) and "
+                          "(tag:unread or tag:inbox)") == 0
+        # Nothing else moved or changed.
+        assert names(root / "acct-one/Inbox/new") == ["keep-one"]
+        assert count(env, "id:keep-one@example.org and tag:unread "
+                          "and tag:inbox") == 1
+
+
+def test_queued_mail_that_cannot_move_returns_to_the_inbox():
+    with tempfile.TemporaryDirectory() as tmp:
+        env, root = setup_move(tmp)
+        queue(env, "junk-two", "trash")      # acct-two has no trash folder
+
+        result = run_hook(env)
+        assert result.returncode == 0, result.stderr
+
+        assert "junk-two" in names(root / "acct-two/Inbox/new")
+        assert count(env, "id:junk-two@example.org and tag:inbox and "
+                          "tag:unread and not tag:queue/trash") == 1
+        assert "back to the inbox" in result.stderr
+
+
+def test_a_failed_index_update_keeps_the_mail_queued_for_a_retry():
+    with tempfile.TemporaryDirectory() as tmp:
+        env, root = setup_move(tmp)
+        queue(env, "junk-one", "trash")
+        real = shutil.which("notmuch")
+        stub = Path(tmp) / "bin" / "notmuch"
+        stub.parent.mkdir()
+        stub.write_text(f'#!/bin/sh\n[ "$1" = new ] && exit 1\n'
+                        f'exec {real} "$@"\n')
+        stub.chmod(0o755)
+
+        broken = dict(env, PATH=f"{stub.parent}:{env['PATH']}")
+        assert run_hook(broken).returncode == 1
+        assert count(env, "tag:queue/trash") == 1
+
+        # A sync always indexes before it runs the hook, which is what finds
+        # the file under its new name.
+        subprocess.run(["notmuch", "new"], env=env, capture_output=True,
+                       check=True)
+        assert run_hook(env).returncode == 0
+        assert count(env, "id:junk-one@example.org and tag:deleted and "
+                          "not tag:queue/trash") == 1
+        assert len(names(root / "acct-one/Trash/cur")) == 1
+
+
 def setup_classifier(tmp, trained=True):
     """A database with one spammy and one ordinary message waiting under
     tag:new, and, when `trained`, a wordlist built from a separate corpus

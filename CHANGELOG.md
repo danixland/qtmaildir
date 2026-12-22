@@ -13,6 +13,10 @@ point at which they are stable.
 
 ### Added
 
+- The `post-new` hook moves mail the user has confirmed for deletion or as
+  spam in `mailctl` into the account's trash or spam folder on the next sync.
+  Restore and Not spam work on it as usual, and a message that cannot be
+  moved returns to the inbox.
 - A local spam classifier in the `post-new` hook. When bogofilter is
   installed and trained, arriving mail it scores as spam is tagged
   `bogo/spam`, and mail it cannot decide `bogo/unsure`. The tags are a

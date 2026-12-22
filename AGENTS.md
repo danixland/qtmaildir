@@ -373,7 +373,7 @@ irreversibly. A restore must be right about its destination or it is worse than
 doing nothing.
 
 **The sync script lives here, in `assets/mailsync.sh`.** It moved from the
-retired `mailctl` project, which never called it: the script is `mbsync` plus
+`mailctl` project, which never called it: the script is `mbsync` plus
 `notmuch new` with a lock, and qtmaildir is the only thing that runs it
 programmatically. Two properties exist for this application's sake and
 must survive any edit. It **prints to stdout as well as its log file**, because
@@ -440,7 +440,7 @@ writes one, and asserts the file loaded before asserting on what it produced.
 by `assets/hooks/mailrules.py`, which share no code and agree by test.
 **Before changing anything about that file's format, read "Changing the rule
 format" at the bottom of this document.** It used to be a cross-repo coupling
-with the `mailctl` CLI; that project is retired and the hooks moved here on
+with the `mailctl` CLI; its rules command is gone and the hooks moved here on
 2026-08-23, so a format change is now one repo and two suites.
 
 **The auto-tagging rules live in a config file, not in the source, and notmuch's
@@ -1158,8 +1158,9 @@ indefinitely unless someone goes looking.
 in `assets/hooks/` rather than in `src/`, and item 166 is one: the tagging hook
 is part of the mail system the user sees, so a defect there gets an item here
 like any other. Item 44 predates that and shipped as commits in this repo and in
-the retired `mailctl`, which is why older entries mention a sibling repo; there
-is no longer one to split work across.
+`mailctl`, which is why older entries mention a sibling repo. That repo is
+active again since 2026-12-22, for agent-assisted triage, and shares only the
+`queue/` tags with this one.
 
 **Then print the open items as a table, and stop.** The user picks what to work
 on; do not start on one, and do not recommend a single item as though the choice
@@ -1302,7 +1303,7 @@ They are two languages either side of one file, so nothing but the format
 couples them. Both readers preserve fields they do not understand
 (`TagRule::unknown`, `Rule.unknown`), which is what lets one save a file the
 other wrote without stripping it. This was a cross-repo coupling with the
-`mailctl` CLI until that project was retired and the hooks moved here on
+`mailctl` CLI until its rules command was dropped and the hooks moved here on
 2026-08-23; the discipline below survives the move because the two readers do.
 
 **The live hook runs every ten minutes on real mail.** Before touching the
@@ -1320,6 +1321,13 @@ schema:
 4. Verify the round trip by hand, since no automated test spans the C++ and the
    Python: save from the dialog, then run the hook over a throwaway index, and
    confirm the rule count and a note survive.
+
+**`queue/trash` and `queue/spam` are an interface with `mailctl`.** Its `act`
+command sets them once the user has confirmed in a popup, and `move_queued()`
+in `post-new` carries out the move, first thing and whether or not the rules
+load. It removes `unread`, which nothing else in the hook may do, because a
+human confirmed that very message. A message it cannot move goes back to the
+inbox, since `mailctl` has already hidden it. Item 220.
 
 **Two hook properties are safety-critical, and being ours now is not a reason to
 weaken them.**

@@ -20,6 +20,9 @@ Runs after every `notmuch new`. Reads ~/.config/mailrules/rules.json and
 applies each enabled rule scoped to `tag:new`, in stage order, then consumes
 the `tag:new` marker.
 
+Before any of that it moves the messages the user has confirmed for deletion
+or as spam in `mailctl` (`queue/trash`, `queue/spam`): see move_queued().
+
 Rules may add any tag and remove most, but this hook REFUSES to remove `unread`,
 and `inbox` unless the rule sets allow_archive, and skips any rule that asks:
 see PROTECTED_REMOVALS below for why.
@@ -48,6 +51,9 @@ import qtmaildirconf
 
 SCOPE = "tag:new"
 
+# mailctl's prefix for a move the user confirmed; the role follows.
+QUEUE = "queue/"
+
 # Tags this hook refuses to REMOVE, whatever a rule says.
 #
 # maildir.synchronize_flags is true, so `unread` is not just an index entry:
@@ -64,9 +70,9 @@ SCOPE = "tag:new"
 # removes `inbox` for it. That checkbox is the confirmation the old comment
 # here asked for before relaxing anything. `unread` has no opt-in.
 # NOT the same list as mailctl.py's PROTECTED_REMOVALS, and the two must not be
-# merged. That one is `{inbox}` and is a GATE: a human can override it with
-# --confirm-destructive. This one is `{unread, inbox}` and is a REFUSAL, because
-# there is no human present to confirm anything when cron runs a sync.
+# merged. That one is a GATE: a human confirms it in a popup. This one is a
+# REFUSAL, because there is no human present to confirm anything when cron runs
+# a sync. move_queued() is not an exception: its human already confirmed.
 PROTECTED_REMOVALS = frozenset({"unread", "inbox"})
 
 
@@ -393,8 +399,8 @@ def apply_moves(rules):
 
     True when done, including when there was nothing to do. False when a
     notmuch step failed, so the caller leaves tag:new in place. A message
-    that cannot be moved (several files, no account, no folder for the role,
-    a failed rename) is logged and left where it is; that is not a failure.
+    that cannot be moved is logged and left where it is; that is not a
+    failure.
     """
     claimed = {}
     for rule in rules:
@@ -413,70 +419,10 @@ def apply_moves(rules):
     if not claimed:
         return True
 
-    root = mail_root()
-    if root is None:
-        log("no mail root; moving nothing")
+    to_tag = move_files({message_id: (rule.move, f"rule '{rule.id}'")
+                         for message_id, rule in claimed.items()})
+    if to_tag is None:
         return False
-
-    pairs = {role: qtmaildirconf.role_folders(role)
-             for role in qtmaildirconf.MOVE_ROLES}
-
-    to_tag = []
-    renamed = False
-    for message_id, rule in claimed.items():
-        paths = search(f"id:{_quote(message_id)}", "files")
-        if paths is None:
-            return False
-        if len(paths) != 1:
-            log(f"rule '{rule.id}': {message_id} has {len(paths)} files; "
-                f"not moved")
-            continue
-
-        source = Path(paths[0])
-        account = account_of(source, root, pairs[rule.move])
-        if account is None or not account[1]:
-            log(f"rule '{rule.id}': {message_id} is in no account with a "
-                f"{rule.move} folder; not moved")
-            continue
-
-        maildir, folder = account
-        target = root / maildir / folder
-        if _within(source, target):
-            to_tag.append((message_id, rule.move, ""))
-            continue
-
-        # The configured folder must already exist. Creating it is how a
-        # mistyped name reaches the server (item 103); cur/ inside a real
-        # folder is safe to create.
-        if not target.is_dir():
-            log(f"rule '{rule.id}': {target} does not exist; not moved")
-            continue
-
-        origin = origin_of(source, root, maildir)
-        try:
-            (target / "cur").mkdir(exist_ok=True)
-            os.rename(source, target / "cur" / fresh_name(source.name))
-        except OSError as exc:
-            log(f"rule '{rule.id}': cannot move {message_id}: {exc}")
-            continue
-        renamed = True
-        to_tag.append((message_id, rule.move, origin))
-
-    if renamed:
-        # Records each rename against the message id it already has, so the
-        # tags survive and no new.tags apply. --no-hooks, or this hook would
-        # run itself.
-        #
-        # ponytail: this also indexes any file that landed after the outer
-        # `notmuch new`, and the closing `-new` then consumes its marker
-        # unseen by the rules. Under mailsync.sh mbsync has finished and the
-        # lock is held, so nothing lands. If the hook ever runs beside a live
-        # mbsync, scope the closing `-new` to the ids seen before this call.
-        result = subprocess.run(["notmuch", "new", "--no-hooks", "--quiet"],
-                                capture_output=True, text=True)
-        if result.returncode != 0:
-            log(f"notmuch new after moving failed: {result.stderr.strip()}")
-            return False
 
     for message_id, role, origin in to_tag:
         # What Mark spam and Delete add, minus `unread`: the hook still never
@@ -492,7 +438,148 @@ def apply_moves(rules):
     return True
 
 
+def move_queued():
+    """Move what the user confirmed in mailctl's popup.
+
+    mailctl tags `queue/trash` or `queue/spam`, removes `inbox`, and moves
+    nothing itself: this hook runs under the sync lock and it does not. The
+    scope is the queue tag, not tag:new, since the mail is not new.
+
+    `unread` IS removed here, unlike everywhere else in this hook, because a
+    human confirmed this very message; the result is what the application's
+    own Delete and Mark spam leave.
+
+    A message that cannot be moved goes back to the inbox: `inbox` is already
+    gone, so leaving it queued would hide it for good. False when a notmuch
+    step failed; the queue tag stays and the next sync retries.
+    """
+    claimed = {}
+    for role in ("spam", "trash"):          # both tags: trash wins
+        ids = search(f'tag:"{QUEUE}{role}"', "messages")
+        if ids is None:
+            return False
+        claimed.update((i, (role, "queued")) for i in ids)
+    if not claimed:
+        return True
+
+    to_tag = move_files(claimed)
+    if to_tag is None:
+        return False
+
+    unqueue = [f"-{QUEUE}{role}" for role in ("spam", "trash")]
+    for message_id, role, origin in to_tag:
+        query = f"id:{_quote(message_id)}"
+        arguments = unqueue + ["+spam" if role == "spam" else "+deleted",
+                               "-inbox", "-unread"]
+        if origin:
+            # Exactly one origin per message, or Restore cannot choose.
+            old = search(query, "tags")
+            if old is None:
+                return False
+            arguments += [f"-{tag}" for tag in old
+                          if tag.startswith("moved-from:")
+                          and tag != f"moved-from:{origin}"]
+            arguments.append(f"+moved-from:{origin}")
+        if not run_tag(arguments, query):
+            return False
+
+    moved = {message_id for message_id, _, _ in to_tag}
+    for message_id in claimed.keys() - moved:
+        log(f"queued: {message_id} goes back to the inbox")
+        if not run_tag(unqueue + ["+inbox"], f"id:{_quote(message_id)}"):
+            return False
+
+    log(f"moved {len(moved)} queued message(s)")
+    return True
+
+
+def move_files(claimed):
+    """Move messages into their account's folder for a role.
+
+    `claimed` maps a message id to (role, who asked, for the log). Returns
+    (id, role, origin) for each message now in place, origin empty when it
+    already was, or None when a notmuch step failed. A message that cannot be
+    moved (several files, no account, no folder for the role, a failed
+    rename) is logged and missing from the result.
+    """
+    root = mail_root()
+    if root is None:
+        log("no mail root; moving nothing")
+        return None
+
+    pairs = {role: qtmaildirconf.role_folders(role)
+             for role in qtmaildirconf.MOVE_ROLES}
+
+    to_tag = []
+    renamed = False
+    for message_id, (role, who) in claimed.items():
+        paths = search(f"id:{_quote(message_id)}", "files")
+        if paths is None:
+            return None
+        if len(paths) != 1:
+            log(f"{who}: {message_id} has {len(paths)} files; "
+                f"not moved")
+            continue
+
+        source = Path(paths[0])
+        account = account_of(source, root, pairs[role])
+        if account is None or not account[1]:
+            log(f"{who}: {message_id} is in no account with a "
+                f"{role} folder; not moved")
+            continue
+
+        maildir, folder = account
+        target = root / maildir / folder
+        if _within(source, target):
+            to_tag.append((message_id, role, ""))
+            continue
+
+        # The configured folder must already exist. Creating it is how a
+        # mistyped name reaches the server (item 103); cur/ inside a real
+        # folder is safe to create.
+        if not target.is_dir():
+            log(f"{who}: {target} does not exist; not moved")
+            continue
+
+        origin = origin_of(source, root, maildir)
+        try:
+            (target / "cur").mkdir(exist_ok=True)
+            os.rename(source, target / "cur" / fresh_name(source.name))
+        except OSError as exc:
+            log(f"{who}: cannot move {message_id}: {exc}")
+            continue
+        renamed = True
+        to_tag.append((message_id, role, origin))
+
+    if renamed:
+        # Records each rename against the message id it already has, so the
+        # tags survive and no new.tags apply. --no-hooks, or this hook would
+        # run itself.
+        #
+        # ponytail: this also indexes any file that landed after the outer
+        # `notmuch new`, and the closing `-new` then consumes its marker
+        # unseen by the rules. Under mailsync.sh mbsync has finished and the
+        # lock is held, so nothing lands. If the hook ever runs beside a live
+        # mbsync, scope the closing `-new` to the ids seen before this call.
+        result = subprocess.run(["notmuch", "new", "--no-hooks", "--quiet"],
+                                capture_output=True, text=True)
+        if result.returncode != 0:
+            log(f"notmuch new after moving failed: {result.stderr.strip()}")
+            return None
+
+    return to_tag
+
+
 def main():
+    # First, and whatever becomes of the rules: a broken rules file must not
+    # strand mail the user deleted. Mail indexed by the `notmuch new` inside
+    # still carries tag:new, so the rules below see it.
+    queue_ok = move_queued()
+    status = run_rules()
+    return status if queue_ok else 1
+
+
+def run_rules():
     store = mailrules.load()
 
     # A file that will not load must NOT reach the consumer below. If the
